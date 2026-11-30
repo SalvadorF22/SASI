@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Rota de Entregas - Estafeta</title>
+    <title>Painel de Rota - Estafeta</title>
     
     <!-- Leaflet CSS -->
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
@@ -60,9 +60,9 @@
     <div id="map"></div>
 
     <div class="container">
-        <h2>Paragens para Amanhã</h2>
+        <h2>Paragens Pendentes para Entrega</h2>
         <div id="lista-pedidos">
-            <p style="color: #666;">A carregar encomendas e a calcular rota...</p>
+            <p style="color: #666;">A calcular a rota mais eficiente...</p>
         </div>
     </div>
 
@@ -73,9 +73,9 @@
     <script src="https://unpkg.com/leaflet-routing-machine@latest/dist/leaflet-routing-machine.js"></script>
 
     <script>
-        // 1. Configuração do Supabase (Preenche com os teus dados do projeto)
+        // 1. Configuração do Supabase (Substitui pelas tuas credenciais se necessário)
         const SUPABASE_URL = 'https://fypbjfcjipomotgyajlt.supabase.co';
-        const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ5cGJqZmNqaXBvbW90Z3lhamx0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE0NjQwMzAsImV4cCI6MjEwNzA0MDAzMH0.F3NJsCTS9002ieSWCXXugt3Fe5wJdVGzlCnLhp6Ot6I';
+        const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ5cGJqZmNqaXBvbW90Z3lhamx0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDEyMDIwMTUsImV4cCI6MjA1Njc3ODAxNX0.eyJpc3MiOiJzdWBhYmFzZSIsInJlZiI6ImZ5cGJqZmNqaXBvbW90Z3lhamx0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDEyMDIwMTUsImV4cCI6MjA1Njc3ODAxNX0';
         const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
         // 2. Inicializar o mapa centrado em Santarém
@@ -86,7 +86,7 @@
             attribution: '© OpenStreetMap'
         }).addTo(map);
 
-        // 3. Ícone verde distinto para a localização atual / ponto de partida
+        // 3. Marcador verde distinto para a localização atual / partida
         var iconePartida = L.icon({
             iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
             shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-shadow.png',
@@ -98,94 +98,177 @@
 
         let routingControl = null;
 
-        // Função para obter a data de amanhã no formato DD/MM/AAAA (igual ao que é gravado pela app Python)
-        function obterDataAmanha() {
-            const amanha = new Date();
-            amanha.setDate(amanha.getDate() + 1);
-            const dia = String(amanha.getDate()).padStart(2, '0');
-            const mes = String(amanha.getMonth() + 1).padStart(2, '0');
-            const ano = amanha.getFullYear();
-            return `${dia}/${mes}/${ano}`;
-        }
-
-        // Função para obter a localização GPS atual do estafeta (com fallback para Santarém)
+        // Obter localização GPS atual (com fallback para Santarém)
         function obterLocalizacaoAtual() {
             return new Promise((resolve) => {
                 if ("geolocation" in navigator) {
                     navigator.geolocation.getCurrentPosition(
-                        (pos) => resolve(L.latLng(pos.coords.latitude, pos.coords.longitude)),
-                        () => resolve(L.latLng(39.2382, -8.6891)), // Fallback se o GPS for recusado
+                        (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+                        () => resolve({ lat: 39.2382, lng: -8.6891 }),
                         { timeout: 5000 }
                     );
                 } else {
-                    resolve(L.latLng(39.2382, -8.6891));
+                    resolve({ lat: 39.2382, lng: -8.6891 });
                 }
             });
         }
 
-        // 4. Carregar encomendas e desenhar a rota completa
-        async function carregarRota() {
+        // --- ALGORITMO NEAREST NEIGHBOR + 2-OPT ---
+        function calcularDistancia(p1, p2) {
+            let dx = p1.lat - p2.lat;
+            let dy = p1.lng - p2.lng;
+            return Math.sqrt(dx * dx + dy * dy);
+        }
+
+        function custoTotalRota(rota) {
+            let total = 0;
+            for (let i = 0; i < rota.length - 1; i++) {
+                total += calcularDistancia(rota[i], rota[i+1]);
+            }
+            return total;
+        }
+
+        function executa2OptSwap(rota, i, j) {
+            let nova = [];
+            for (let c = 0; c <= i - 1; c++) nova.push(rota[c]);
+            for (let c = j; c >= i; c--) nova.push(rota[c]);
+            for (let c = j + 1; c < rota.length; c++) nova.push(rota[c]);
+            return nova;
+        }
+
+        function otimizarRotaNN2Opt(inicio, pontos) {
+            if (pontos.length <= 1) return [inicio, ...pontos];
+
+            // 1. Nearest Neighbor (Vizinho Mais Próximo)
+            let rotaNN = [inicio];
+            let naoVisitados = [...pontos];
+            let atual = inicio;
+
+            while (naoVisitados.length > 0) {
+                let maisProximoIdx = 0;
+                let menorDist = calcularDistancia(atual, naoVisitados[0]);
+
+                for (let i = 1; i < naoVisitados.length; i++) {
+                    let dist = calcularDistancia(atual, naoVisitados[i]);
+                    if (dist < menorDist) {
+                        menorDist = dist;
+                        maisProximoIdx = i;
+                    }
+                }
+
+                atual = naoVisitados.splice(maisProximoIdx, 1)[0];
+                rotaNN.append ? rotaNN.append(atual) : rotaNN.push(atual);
+            }
+
+            // 2. Otimização 2-Opt
+            let melhorRota = [...rotaNN];
+            let melhoria = true;
+            let iteracoes = 0;
+
+            while (melhoria && iteracoes < 50) {
+                melhoria = false;
+                iteracoes++;
+                for (let i = 1; i < melhorRota.length - 2; i++) {
+                    for (let j = i + 1; j < melhorRota.length - 1; j++) {
+                        let novaRota = executa2OptSwap(melhorRota, i, j);
+                        if (custoTotalRota(novaRota) < custoTotalRota(melhorRota)) {
+                            melhorRota = novaRota;
+                            melhoria = true;
+                        }
+                    }
+                }
+            }
+
+            return melhorRota;
+        }
+
+        // 4. Carregar encomendas da tabela CompletedOrders e gerar rota otimizada
+        async function carregarPainelEstafeta() {
             try {
-                // Limpar rota anterior se existir
                 if (routingControl) {
                     map.removeControl(routingControl);
                 }
 
-                // Obter ponto de partida e colocar marcador verde
-                const pontoPartida = await obterLocalizacaoAtual();
-                L.marker(pontoPartida, { icon: iconePartida }).addTo(map)
-                    .bindPopup("<b>📍 Ponto de Partida / Localização Atual</b>");
+                // Obter localização inicial do estafeta
+                const coordsPartida = await obterLocalizacaoAtual();
+                const objPartida = L.latLng(coordsPartida.lat, coordsPartida.lng);
 
-                let waypoints = [pontoPartida];
+                L.marker(objPartida, { icon: iconePartida }).addTo(map)
+                    .bindPopup("<b>📍 Localização Atual / Partida</b>");
 
-                // Buscar pedidos de amanhã ao Supabase
-                const dataAmanha = obterDataAmanha();
+                // Buscar apenas encomendas pendentes (Delivered = false) na tabela CompletedOrders
                 const { data: pedidos, error } = await supabaseClient
                     .from('CompletedOrders')
                     .select('*')
-                    .eq('Date', dataAmanha);
+                    .eq('Delivered', false);
 
                 if (error) throw error;
 
-                let listaHtml = "";
-
                 if (!pedidos || pedidos.length === 0) {
-                    document.getElementById('lista-pedidos').innerHTML = "<p>Não existem entregas agendadas para amanhã.</p>";
-                    map.setView(pontoPartida, 13);
+                    document.getElementById('lista-pedidos').innerHTML = "<p>Parabéns! Não existem entregas pendentes.</p>";
+                    map.setView(objPartida, 13);
                     return;
                 }
 
-                pedidos.forEach((pedido, index) => {
+                let listaEntregas = [];
+
+                pedidos.forEach(pedido => {
                     if (pedido.Address && pedido.Address.includes(",")) {
                         let partes = pedido.Address.split(",");
                         let lat = parseFloat(partes[0].trim());
-                        let lon = parseFloat(partes[1].trim());
+                        let lng = parseFloat(partes[1].trim());
 
-                        if (!isNaN(lat) && !isNaN(lon)) {
-                            // Adicionar ponto à lista de waypoints da rota
-                            waypoints.push(L.latLng(lat, lon));
-
-                            // Adicionar marcador azul normal para cada entrega
-                            L.marker([lat, lon]).addTo(map)
-                                .bindPopup(`<b>#${index + 1} - Encomenda #${pedido.id}</b><br>Hora preferencial: ${pedido.PreferredTime || 'N/A'}`);
-
-                            // Criar cartão na lista inferior
-                            listaHtml += `
-                                <div class="pedido-card" id="card-pedido-${pedido.id}">
-                                    <div>
-                                        <strong>#${index + 1} — Encomenda #${pedido.id}</strong><br>
-                                        <small style="color: #666;">Coordenadas: ${lat.toFixed(4)}, ${lon.toFixed(4)} | Hora: ${pedido.PreferredTime || 'Sem preferência'}</small>
-                                    </div>
-                                    <button class="btn-entregue" onclick="marcarEntregue(${pedido.id})">Entregue</button>
-                                </div>
-                            `;
+                        if (!isNaN(lat) && !isNaN(lng)) {
+                            listaEntregas.push({
+                                id: pedido.id,
+                                lat: lat,
+                                lng: lng,
+                                PreferredTime: pedido.PreferredTime || 'Sem preferência',
+                                latLngObj: L.latLng(lat, lng)
+                            });
                         }
                     }
                 });
 
+                if (listaEntregas.length === 0) {
+                    document.getElementById('lista-pedidos').innerHTML = "<p>Nenhuma coordenada válida encontrada nas encomendas pendentes.</p>";
+                    return;
+                }
+
+                // Otimizar a rota usando NN + 2-opt
+                let pontosOtimizados = otimizarRotaNN2Opt(coordsPartida, listaEntregas);
+
+                // Montar waypoints e HTML ordenado
+                let waypoints = [];
+                let listaHtml = "";
+
+                // Remover o ponto de partida da lista otimizada para renderizar as paragens
+                let paragensOrdenadas = pontosOtimizados.filter(p => p.id !== undefined);
+
+                waypoints.push(objPartida);
+
+                paragensOrdenadas.forEach((paragem, index) => {
+                    waypoints.push(paragem.latLngObj);
+
+                    // Adicionar marcador azul no mapa
+                    L.marker(paragem.latLngObj).addTo(map)
+                        .bindPopup(`<b>#${index + 1} - Encomenda #${paragem.id}</b><br>Hora: ${paragem.PreferredTime}`);
+
+                    // Criar cartão visual na lista com botão de entregar
+                    listaHtml += `
+                        <div class="pedido-card" id="card-${paragem.id}">
+                            <div>
+                                <strong>#${index + 1} — Encomenda #${paragem.id}</strong><br>
+                                <small style="color: #666;">Coordenadas: ${paragem.lat.toFixed(4)}, ${paragem.lng.toFixed(4)} | Hora: ${paragem.PreferredTime}</small>
+                            </div>
+                            <button class="btn-entregue" onclick="marcarComoEntregue(${paragem.id})">Entregue</button>
+                        </div>
+                    `;
+                });
+
                 document.getElementById('lista-pedidos').innerHTML = listaHtml;
 
-                // 5. Desenhar a linha da rota a partir do marcador verde até às entregas
+                // Desenhar a rota otimizada no mapa com o Leaflet Routing Machine
                 if (waypoints.length > 1) {
                     routingControl = L.Routing.control({
                         waypoints: waypoints,
@@ -197,34 +280,34 @@
                         lineOptions: {
                             styles: [{ color: '#0d6efd', weight: 5, opacity: 0.8 }]
                         },
-                        createMarker: function() { return null; } // Não duplica os marcadores já criados
+                        createMarker: function() { return null; } // Evita marcadores duplicados
                     }).addTo(map);
                 }
 
-            } catch (error) {
-                console.error("Erro ao carregar a rota:", error);
-                document.getElementById('lista-pedidos').innerHTML = `<p style="color: red;">Erro ao carregar encomendas: ${error.message}</p>`;
+            } catch (err) {
+                console.error("Erro ao carregar rota:", err);
+                document.getElementById('lista-pedidos').innerHTML = `<p style="color: red;">Erro ao carregar dados: ${err.message}</p>`;
             }
         }
 
-        // Função para remover/concluir encomenda entregue
-        async function marcarEntregue(idPedido) {
+        // 5. Função para atualizar o estado da encomenda para entregue (Delivered = true) no Supabase
+        async function marcarComoEntregue(idPedido) {
             try {
                 const { error } = await supabaseClient
                     .from('CompletedOrders')
-                    .delete()
+                    .update({ Delivered: true })
                     .eq('id', idPedido);
 
                 if (error) throw error;
 
-                // Recarregar o mapa e a rota sem a encomenda já entregue
-                location.reload();
+                // Recarregar o painel para atualizar a rota sem a encomenda concluída
+                carregarPainelEstafeta();
             } catch (err) {
-                alert("Erro ao atualizar estado da encomenda: " + err.message);
+                alert("Erro ao marcar como entregue: " + err.message);
             }
         }
 
-        carregarRota();
+        carregarPainelEstafeta();
     </script>
 </body>
 </html>
