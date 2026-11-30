@@ -141,7 +141,7 @@
                 // Buscar pedidos de amanhã ao Supabase
                 const dataAmanha = obterDataAmanha();
                 const { data: pedidos, error } = await supabaseClient
-                    .from('Orders')
+                    .from('CompletedOrders')
                     .select('*')
                     .eq('Date', dataAmanha);
 
