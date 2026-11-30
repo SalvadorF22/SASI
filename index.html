@@ -211,7 +211,7 @@
         async function marcarEntregue(idPedido) {
             try {
                 const { error } = await supabaseClient
-                    .from('Orders')
+                    .from('CompletedOrders')
                     .delete()
                     .eq('id', idPedido);
 
